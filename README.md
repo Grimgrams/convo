@@ -56,6 +56,6 @@ See `convo --help` for the command reference.
 
 ## Agent skill
 
-An OpenCode skill is bundled at `.opencode/skills/conversation-archive/`.
+An OpenCode skill is bundled at `.opencode/skills/convo/`.
 It teaches an agent to author conversation JSON, archive sessions with
 `convo save --append`, and recall them with `search`, `show`, and `resume`.
