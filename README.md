@@ -1,6 +1,6 @@
 # convo
 
-Conversation memory for LLM agents: gzip-compressed JSON archives with
+Conversation memory for LLM agents: compressed JSON archives with
 full-text search, matching snippets, and budgeted resume blocks.
 
 `convo` is built to be called by an agent, not a human. Commands are
@@ -30,7 +30,7 @@ convo search gzip compression                 # full-text search + snippets
 convo search "resume budget" --json           # structured results
 convo resume <id> --last 20 --max-chars 16000 # context block
 convo show <id> --compact                     # full record as JSON
-convo reindex                                 # rebuild index.json from archives
+convo reindex                                 # rebuild index from archives
 ```
 
 `save` also reads JSON from stdin when `--input` is omitted. Use `--input -`
@@ -93,14 +93,72 @@ Run `convo schema` for the machine-readable version.
 ```text
 ~/.convo/
 ├── conversations/
-│   └── <id>.json.gz
-└── index.json
+│   ├── <id>.json.gz     # legacy gzip archive
+│   └── <id>.json.zst    # current zstd archive (default for new saves)
+└── index.json.gz         # gzip-compressed compact JSON index
 ```
 
 Set `CONVO_DIR` to use a different root. The index stores metadata only, so
 `list` stays cheap. `search` decompresses archives when it needs turn content;
-use `--metadata-only` to skip that. If `index.json` is lost or stale, run
+use `--metadata-only` to skip that. If `index.json.gz` is lost or stale, run
 `convo reindex` to rebuild it from the archive files.
+
+The index is written as gzip-compressed compact JSON (`index.json.gz`). A
+legacy plain `index.json` is still readable if present, but new writes use the
+compressed form.
+
+## Compression
+
+Archives support two on-disk formats, auto-detected by magic bytes so mixed
+archives coexist transparently:
+
+| Format | Extension | Default level | Notes |
+|--------|-----------|---------------|-------|
+| gzip   | `.json.gz` | 6             | Legacy format; still fully supported |
+| zstd   | `.json.zst` | 9             | Default for new archives; faster decode |
+
+### Format selection
+
+- **New conversations** are written with the default format (zstd).
+- **Append / replace** preserves the existing archive's format, so an old
+  gzip archive stays gzip even after appending new turns.
+- **`reindex`** does not recompress archives; it reads whatever format is on
+  disk. To migrate old gzip archives to zstd, replace each archive with a
+  fresh `save --replace`.
+
+The `metadata.compression_used` field records which format each archive uses
+(`"gzip"` or `"zstd"`).
+
+### Compression ratios (real data)
+
+On a sample conversation archive (6,087 bytes uncompressed):
+
+```
+gzip-6: 2,477 bytes (40.7% of original)
+zstd-9: 2,482 bytes (40.8% of original)
+zstd-22: 2,439 bytes (40.1% of original)
+```
+
+Per-file zstd matches gzip on single-archive ratio. The larger win as the
+corpus grows is cross-archive redundancy (shared JSON keys, role tags, project
+vocabulary), which is not yet exploited. See "Compression roadmap" below.
+
+## Compression roadmap
+
+The archive compression work is split into phases:
+
+| Phase | Status | Change | Benefit |
+|-------|--------|--------|---------|
+| 1 | ✅ Done | Compress `index.json` → `index.json.gz` (compact JSON + gzip) | ~55% smaller index |
+| 2 | ✅ Done | Archives: zstd + gzip, auto-detect, backward compatible | New archives use zstd; old gzip archives still load |
+| 2b | Planned | Shared zstd dictionary trained on the corpus | Exploits cross-archive redundancy |
+| 3 | Planned | Persistent inverted index for search | Avoid decompressing non-matching archives |
+| 4 | Planned | Solid rollups for old, read-only conversations | Best ratio for historical data |
+
+Phase 2b is the next step: training a zstd dictionary from a sample of your
+archives and using it for all new zstd writes. Because the dictionary is
+versioned and stored alongside the index, old archives continue to decompress
+without it.
 
 ## Agent skill
 

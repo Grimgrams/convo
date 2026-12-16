@@ -30,7 +30,7 @@ fn print_usage() {
     println!("  - run `convo schema` for the exact input JSON schema.");
     println!();
     println!("STORAGE");
-    println!("  $CONVO_DIR or ~/.convo (conversations/<id>.json.gz plus index.json)");
+    println!("  $CONVO_DIR or ~/.convo (conversations/<id>.json.gz plus index.json.gz)");
 }
 
 /// Turn `--flag=value` into `--flag value` so command parsers only need one form.

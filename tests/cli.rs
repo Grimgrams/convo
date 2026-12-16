@@ -225,7 +225,7 @@ fn reindex_rebuilds_a_missing_index() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
 
-    fs::remove_file(dir.join("store/index.json")).unwrap();
+    fs::remove_file(dir.join("store/index.json.gz")).unwrap();
     let out = convo(&dir, &["list", "--json"]);
     let list = parse_stdout(&out);
     assert_eq!(list["total"].as_u64(), Some(0));

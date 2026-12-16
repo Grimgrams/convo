@@ -242,8 +242,15 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     storage::sanitize_id(&conversation.id)?;
 
     let root = storage::data_dir()?;
-    let path = storage::conversation_path(&root, &conversation.id)?;
     let existing = storage::try_load_conversation(&conversation.id)?;
+
+    // Determine the format to write: preserve the existing archive's format on
+    // append/replace, otherwise use the default (zstd) for new conversations.
+    let write_format = match &existing {
+        Some((_, fmt)) => *fmt,
+        None => storage::CompressionFormat::DEFAULT,
+    };
+    let path = storage::conversation_path(&root, &conversation.id, write_format)?;
 
     // Appending to an existing archive may carry only a summary/keyword update,
     // but a new conversation still needs real content.
@@ -272,7 +279,7 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     let mut skipped_duplicates = 0;
 
     if append {
-        if let Some(existing) = existing {
+        if let Some((existing, _fmt)) = existing {
             let existing_updated_at = existing.metadata.updated_at.clone();
             let incoming_timestamp = conversation.metadata.timestamp.clone();
 
@@ -309,7 +316,7 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     }
 
     conversation.metadata.total_turns = conversation.turns.len();
-    conversation.metadata.compression_used = "gzip".to_string();
+    conversation.metadata.compression_used = write_format.name().to_string();
 
     // Converge so stored metadata matches the real uncompressed size.
     conversation.metadata.original_size_bytes = 0;
@@ -323,7 +330,8 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
         conversation.metadata.original_size_bytes = size;
     }
 
-    let (compressed, original_size) = storage::compress_conversation(&conversation)?;
+    let (compressed, original_size, _fmt) =
+        storage::compress_conversation(&conversation, write_format)?;
 
     fs::create_dir_all(storage::conversations_dir(&root))?;
     storage::atomic_write(&path, &compressed)?;
@@ -335,7 +343,7 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
         total_turns: conversation.metadata.total_turns,
         summary: conversation.summary.clone(),
         keywords: conversation.keywords.clone(),
-        file: format!("{}.json.gz", conversation.id),
+        file: format!("{}.{}", conversation.id, write_format.extension()),
         original_size_bytes: original_size,
         compressed_size_bytes: compressed.len(),
     };
@@ -379,13 +387,17 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
             for item in read_dir {
                 let path = item?.path();
                 let file_name = match path.file_name().and_then(|name| name.to_str()) {
-                    Some(name) if name.ends_with(".json.gz") => name.to_string(),
+                    Some(name) if name.ends_with(".json.gz") || name.ends_with(".json.zst") => {
+                        name.to_string()
+                    }
                     _ => continue,
                 };
-                let id = file_name.trim_end_matches(".json.gz");
+                let id = file_name
+                    .trim_end_matches(".json.gz")
+                    .trim_end_matches(".json.zst");
 
                 match storage::load_conversation(id) {
-                    Ok(conversation) => {
+                    Ok((conversation, _fmt)) => {
                         if conversation.id != id {
                             eprintln!(
                                 "warning: skipping {file_name}: internal id {} does not match file name",
@@ -429,7 +441,7 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
             json!({
                 "reindexed": entries.len(),
                 "skipped": skipped,
-                "index": root.join("index.json").display().to_string(),
+                "index": root.join("index.json.gz").display().to_string(),
             })
         );
     } else {
@@ -664,7 +676,7 @@ pub fn search(args: &[String]) -> Result<(), io::Error> {
         let mut turn_matches: Vec<(usize, usize, String, String)> = Vec::new();
         if !metadata_only {
             match storage::load_conversation(&entry.id) {
-                Ok(loaded) => {
+                Ok((loaded, _fmt)) => {
                     for (turn_index, turn) in loaded.turns.iter().enumerate() {
                         let lower = turn.content.to_lowercase();
                         haystack.push_str(&lower);
@@ -813,7 +825,7 @@ pub fn show(args: &[String]) -> Result<(), io::Error> {
     }
 
     let id = id.ok_or_else(|| invalid("usage: convo show <id> [--compact]"))?;
-    let conversation = storage::load_conversation(&id)?;
+    let (conversation, _fmt) = storage::load_conversation(&id)?;
     let output = if compact {
         serde_json::to_string(&conversation)
     } else {
@@ -914,7 +926,7 @@ pub fn resume(args: &[String]) -> Result<(), io::Error> {
 
     let id =
         id.ok_or_else(|| invalid("usage: convo resume <id> [--last N] [--max-chars N] [--json]"))?;
-    let conversation = storage::load_conversation(&id)?;
+    let (conversation, _fmt) = storage::load_conversation(&id)?;
 
     let total_turns = conversation.turns.len();
     let (turns, truncated) = build_resume_turns(&conversation.turns, last, max_chars);
