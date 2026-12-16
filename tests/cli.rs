@@ -375,3 +375,81 @@ fn trains_dictionary_and_roundtrips_zstd_dict_archives() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn search_index_prunes_and_stays_in_sync() {
+    let dir = temp_dir("search-index");
+
+    for (id, animal) in [("conv_kangaroo", "kangaroo"), ("conv_pangolin", "pangolin")] {
+        let input = write_json(
+            &dir,
+            &format!("{id}.json"),
+            &json!({
+                "id": id,
+                "metadata": {"timestamp": "2026-12-15T22:00:00Z"},
+                "turns": [
+                    {"role": "user", "content": format!("Tell me about the {animal}")},
+                    {"role": "assistant", "content": format!("The {animal} is a distinctive animal")}
+                ],
+                "summary": format!("Facts about the {animal}"),
+                "keywords": [animal]
+            }),
+        );
+        let out = convo(&dir, &["save", "--input", input.to_str().unwrap(), "--quiet"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    let out = convo(&dir, &["reindex", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(dir.join("store/search-index.json.zst").exists());
+
+    let hit_ids = |out: &Output| -> Vec<String> {
+        let value = parse_stdout(out);
+        value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let out = convo(&dir, &["search", "kangaroo", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(hit_ids(&out), vec!["conv_kangaroo"]);
+
+    // Appending must update the search index, otherwise the new turn is
+    // invisible to pruned search.
+    let delta = write_json(
+        &dir,
+        "delta.json",
+        &json!({
+            "id": "conv_pangolin",
+            "metadata": {"timestamp": "2026-12-15T23:00:00Z"},
+            "turns": [{"role": "user", "content": "Also compare it with a kangaroo"}],
+            "summary": "",
+            "keywords": []
+        }),
+    );
+    let out = convo(
+        &dir,
+        &["save", "--append", "--input", delta.to_str().unwrap(), "--quiet"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = convo(&dir, &["search", "kangaroo", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mut ids = hit_ids(&out);
+    ids.sort();
+    assert_eq!(ids, vec!["conv_kangaroo", "conv_pangolin"]);
+
+    // Without the search index, search falls back to a full scan and still
+    // returns the same results.
+    fs::remove_file(dir.join("store/search-index.json.zst")).unwrap();
+    let out = convo(&dir, &["search", "kangaroo", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let mut ids = hit_ids(&out);
+    ids.sort();
+    assert_eq!(ids, vec!["conv_kangaroo", "conv_pangolin"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

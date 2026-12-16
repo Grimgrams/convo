@@ -30,8 +30,8 @@ convo search gzip compression                 # full-text search + snippets
 convo search "resume budget" --json           # structured results
 convo resume <id> --last 20 --max-chars 16000 # context block
 convo show <id> --compact                     # full record as JSON
-convo reindex                                 # rebuild index from archives
-convo reindex --train-dictionary              # rebuild index + train zstd dictionary
+convo reindex                                 # rebuild index + search index
+convo reindex --train-dictionary              # also train the zstd dictionary
 ```
 
 `save` also reads JSON from stdin when `--input` is omitted. Use `--input -`
@@ -97,6 +97,7 @@ Run `convo schema` for the machine-readable version.
 │   ├── <id>.json.gz     # legacy gzip archive
 │   └── <id>.json.zst    # current zstd archive (default for new saves)
 ├── index.json.gz         # gzip-compressed compact JSON index
+├── search-index.json.zst # optional per-conversation token sets for search
 └── dictionary            # optional trained zstd dictionary
 ```
 
@@ -108,6 +109,26 @@ use `--metadata-only` to skip that. If `index.json.gz` is lost or stale, run
 The index is written as gzip-compressed compact JSON (`index.json.gz`). A
 legacy plain `index.json` is still readable if present, but new writes use the
 compressed form.
+
+## Search index
+
+`reindex` also builds `search-index.json.zst`: a map from conversation id to
+the sorted set of tokens in that conversation (id, summary, keywords, turns).
+`search` uses it to prune archives before decompressing them: a conversation
+whose tokens cannot contain every query term is skipped without any I/O.
+
+The index is exact for ASCII-alphanumeric terms (tokens are maximal
+alphanumeric runs, so a substring match always lies inside one token). It is
+ignored, and search falls back to a full scan, when:
+
+- a query term contains punctuation (`a/b`, `config.rs`) and could span tokens,
+- the token index is missing (run `reindex`),
+- the index is stale: its id set or fingerprint does not match `index.json.gz`.
+
+`save` keeps an existing search index in sync, so appends are searchable
+immediately. Measured on 100 archives of ~1.2 MB total, search drops from
+~14 ms to ~5 ms; the gain grows with corpus size since only candidates are
+decompressed. The search index itself was ~4 KB for that corpus.
 
 ## Compression
 
@@ -179,7 +200,7 @@ The archive compression work is split into phases:
 | 1 | ✅ Done | Compress `index.json` → `index.json.gz` (compact JSON + gzip) | ~55% smaller index |
 | 2 | ✅ Done | Archives: zstd + gzip, auto-detect, backward compatible | New archives use zstd; old gzip archives still load |
 | 2b | ✅ Done | Shared zstd dictionary trained on the corpus | Exploits cross-archive redundancy |
-| 3 | Planned | Persistent inverted index for search | Avoid decompressing non-matching archives |
+| 3 | ✅ Done | Persistent search index (per-conversation token sets) | Avoids decompressing non-matching archives |
 | 4 | Planned | Solid rollups for old, read-only conversations | Best ratio for historical data |
 
 ## Agent skill

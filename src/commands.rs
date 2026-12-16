@@ -359,6 +359,17 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     index.sort_by(|a, b| b.activity_timestamp().cmp(a.activity_timestamp()));
     storage::save_index(&root, &index)?;
 
+    // Keep an existing search index in sync; it is created by `reindex`.
+    if let Some(mut search_index) = storage::load_search_index(&root)? {
+        search_index.conversations.insert(
+            conversation.id.clone(),
+            storage::conversation_tokens(&conversation),
+        );
+        search_index.version = storage::SEARCH_INDEX_VERSION;
+        search_index.fingerprint = storage::index_fingerprint(&index);
+        storage::save_search_index(&root, &search_index)?;
+    }
+
     let report = SaveReport {
         id: conversation.id.clone(),
         status,
@@ -409,6 +420,12 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
     // Load after training so freshly trained dictionaries are used.
     let dictionary = storage::load_dictionary(&root)?;
 
+    let mut search_index = storage::SearchIndex {
+        version: storage::SEARCH_INDEX_VERSION,
+        fingerprint: 0,
+        conversations: Default::default(),
+    };
+
     match fs::read_dir(&dir) {
         Ok(read_dir) => {
             for item in read_dir {
@@ -436,6 +453,10 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
                         let compressed_size_bytes = fs::metadata(&path)
                             .map(|meta| meta.len() as usize)
                             .unwrap_or(0);
+                        search_index.conversations.insert(
+                            conversation.id.clone(),
+                            storage::conversation_tokens(&conversation),
+                        );
                         entries.push(IndexEntry {
                             id: conversation.id.clone(),
                             timestamp: conversation.metadata.timestamp.clone(),
@@ -461,6 +482,8 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
 
     entries.sort_by(|a, b| b.activity_timestamp().cmp(a.activity_timestamp()));
     storage::save_index(&root, &entries)?;
+    search_index.fingerprint = storage::index_fingerprint(&entries);
+    storage::save_search_index(&root, &search_index)?;
 
     if json_out {
         println!(
@@ -469,6 +492,7 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
                 "reindexed": entries.len(),
                 "skipped": skipped,
                 "index": root.join("index.json.gz").display().to_string(),
+                "search_index": storage::search_index_path(&root).display().to_string(),
                 "dictionary_trained": trained,
                 "dictionary": if storage::dictionary_path(&root).exists() {
                     Some(storage::dictionary_path(&root).display().to_string())
@@ -682,9 +706,28 @@ pub fn search(args: &[String]) -> Result<(), io::Error> {
     if index.is_empty() && storage::conversations_dir(&root).is_dir() {
         eprintln!("hint: index is empty; run `convo reindex`");
     }
+
+    // Prune archives that cannot match before decompressing them. The search
+    // index is exact for ASCII alphanumeric terms and falls back to a full
+    // scan otherwise (see storage::search_candidates).
+    let candidates: Option<std::collections::BTreeSet<String>> = if metadata_only {
+        None
+    } else {
+        match storage::load_search_index(&root)? {
+            Some(search_index) => storage::search_candidates(&search_index, &index, &terms),
+            None => None,
+        }
+    };
+
     let mut scored: Vec<(usize, SearchHit)> = Vec::new();
 
     for entry in &index {
+        if let Some(candidates) = &candidates {
+            if !candidates.contains(&entry.id) {
+                continue;
+            }
+        }
+
         let mut haystack = format!(
             "{}\n{}\n{}\n",
             entry.id.to_lowercase(),

@@ -2,6 +2,8 @@ use crate::model::{Conversation, IndexEntry};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -416,6 +418,160 @@ pub fn save_index(root: &Path, entries: &[IndexEntry]) -> Result<(), io::Error> 
     Ok(())
 }
 
+// --- Search index ---
+
+/// Current on-disk search index format version.
+pub const SEARCH_INDEX_VERSION: u32 = 1;
+
+/// Per-conversation token sets, used to prune archives before decompressing
+/// them during search. Tokens are lowercase maximal alphanumeric runs.
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct SearchIndex {
+    #[serde(default)]
+    pub version: u32,
+    /// Fingerprint of the main index this was built from, so a stale search
+    /// index (for example after an interrupted save) is never trusted.
+    #[serde(default)]
+    pub fingerprint: u64,
+    /// conversation id -> sorted unique tokens
+    #[serde(default)]
+    pub conversations: BTreeMap<String, Vec<String>>,
+}
+
+/// FNV-1a fingerprint of the metadata that changes when an archive changes.
+pub fn index_fingerprint(entries: &[IndexEntry]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut sorted: Vec<&IndexEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let mut hash = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    };
+    for entry in sorted {
+        feed(entry.id.as_bytes());
+        feed(entry.timestamp.as_bytes());
+        feed(entry.updated_at.as_deref().unwrap_or("").as_bytes());
+        feed(entry.total_turns.to_string().as_bytes());
+        feed(entry.compressed_size_bytes.to_string().as_bytes());
+    }
+    hash
+}
+
+pub fn search_index_path(root: &Path) -> PathBuf {
+    root.join("search-index.json.zst")
+}
+
+/// Split text into lowercase maximal alphanumeric runs.
+pub fn tokenize(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_lowercase())
+        .collect()
+}
+
+/// Every token a conversation can match against: id, summary, keywords and
+/// turn contents (the same haystack `search` scans).
+pub fn conversation_tokens(conversation: &Conversation) -> Vec<String> {
+    let mut tokens = BTreeSet::new();
+    tokens.extend(tokenize(&conversation.id));
+    tokens.extend(tokenize(&conversation.summary));
+    for keyword in &conversation.keywords {
+        tokens.extend(tokenize(keyword));
+    }
+    for turn in &conversation.turns {
+        tokens.extend(tokenize(&turn.content));
+    }
+    tokens.into_iter().collect()
+}
+
+pub fn load_search_index(root: &Path) -> Result<Option<SearchIndex>, io::Error> {
+    match fs::read(search_index_path(root)) {
+        Ok(bytes) => {
+            let raw = zstd_decompress(&bytes, None)?;
+            let index = serde_json::from_slice(&raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Ok(Some(index))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_search_index(root: &Path, index: &SearchIndex) -> Result<(), io::Error> {
+    fs::create_dir_all(root)?;
+    let raw = serde_json::to_vec(index)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 9)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoder.write_all(&raw)?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    atomic_write(&search_index_path(root), &compressed)?;
+    Ok(())
+}
+
+/// Candidate conversation ids for a query, or None when the search index
+/// cannot be trusted to be exact (missing, stale, or the query uses characters
+/// outside the token alphabet). A correct implementation must never prune a
+/// conversation that the full scan would match.
+///
+/// Terms are matched as substrings of tokens, mirroring `search`'s substring
+/// semantics: for ASCII alphanumeric terms, any occurrence in the haystack lies
+/// inside a single token.
+pub fn search_candidates(
+    search_index: &SearchIndex,
+    entries: &[IndexEntry],
+    terms: &[String],
+) -> Option<BTreeSet<String>> {
+    if search_index.version != SEARCH_INDEX_VERSION {
+        return None;
+    }
+    // A term with non-alphanumeric characters could span token boundaries, so
+    // the token index cannot prove a miss.
+    if !terms
+        .iter()
+        .all(|term| term.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return None;
+    }
+    // The index must describe exactly the archives in the main index, and
+    // must have been built from the current version of them.
+    let entry_ids: BTreeSet<&String> = entries.iter().map(|entry| &entry.id).collect();
+    let indexed_ids: BTreeSet<&String> = search_index.conversations.keys().collect();
+    if entry_ids != indexed_ids {
+        return None;
+    }
+    if search_index.fingerprint != index_fingerprint(entries) {
+        return None;
+    }
+
+    let mut candidates: Option<BTreeSet<String>> = None;
+    for term in terms {
+        let matching: BTreeSet<String> = search_index
+            .conversations
+            .iter()
+            .filter(|(_, tokens)| tokens.iter().any(|token| token.contains(term.as_str())))
+            .map(|(id, _)| id.clone())
+            .collect();
+        candidates = Some(match candidates {
+            Some(existing) => existing.intersection(&matching).cloned().collect(),
+            None => matching,
+        });
+    }
+    candidates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +704,103 @@ mod tests {
             .expect("decompress");
         assert_eq!(detected, CompressionFormat::Zstd);
         assert_eq!(loaded.turns, conversation.turns);
+    }
+
+    fn sample_entry(id: &str) -> IndexEntry {
+        IndexEntry {
+            id: id.to_string(),
+            timestamp: "2026-12-15T22:00:00Z".to_string(),
+            updated_at: None,
+            total_turns: 2,
+            summary: format!("summary for {id}"),
+            keywords: vec!["search".to_string()],
+            file: format!("{id}.json.zst"),
+            original_size_bytes: 100,
+            compressed_size_bytes: 50,
+        }
+    }
+
+    fn sample_search_index(entries: &[IndexEntry]) -> SearchIndex {
+        let mut conversations = BTreeMap::new();
+        for entry in entries {
+            conversations.insert(
+                entry.id.clone(),
+                tokenize(&format!("{} {} {}", entry.id, entry.summary, "compression archive")),
+            );
+        }
+        SearchIndex {
+            version: SEARCH_INDEX_VERSION,
+            fingerprint: index_fingerprint(entries),
+            conversations,
+        }
+    }
+
+    #[test]
+    fn tokenizes_lowercase_alphanumeric_runs() {
+        assert_eq!(
+            tokenize("Gzip-6: 2,477 bytes (40.7% of original)"),
+            vec!["gzip", "6", "2", "477", "bytes", "40", "7", "of", "original"]
+        );
+    }
+
+    #[test]
+    fn conversation_tokens_cover_the_search_haystack() {
+        let tokens = conversation_tokens(&sample_conversation());
+        for expected in ["conv", "dict", "test", "compression", "dictionary", "archives"] {
+            assert!(tokens.contains(&expected.to_string()), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn search_candidates_prunes_by_token_substring() {
+        let entries = vec![sample_entry("conv_alpha"), sample_entry("conv_beta")];
+        let search_index = sample_search_index(&entries);
+
+        // "compress" is a substring of the token "compression" in both.
+        let both = search_candidates(
+            &search_index,
+            &entries,
+            &["compress".to_string()],
+        )
+        .expect("candidates");
+        assert_eq!(both.len(), 2);
+
+        // "alpha" only appears in conv_alpha's id.
+        let alpha =
+            search_candidates(&search_index, &entries, &["alpha".to_string()]).expect("candidates");
+        assert_eq!(alpha.into_iter().collect::<Vec<_>>(), vec!["conv_alpha"]);
+
+        // Multiple terms intersect.
+        let none = search_candidates(
+            &search_index,
+            &entries,
+            &["alpha".to_string(), "beta".to_string()],
+        )
+        .expect("candidates");
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn search_candidates_fall_back_when_unprovable() {
+        let entries = vec![sample_entry("conv_alpha"), sample_entry("conv_beta")];
+        let search_index = sample_search_index(&entries);
+
+        // A term with punctuation could span token boundaries.
+        assert!(search_candidates(&search_index, &entries, &["a/b".to_string()]).is_none());
+
+        // A stale fingerprint means the token sets may not match the archives.
+        let mut stale = sample_search_index(&entries);
+        stale.fingerprint = 0;
+        assert!(search_candidates(&stale, &entries, &["alpha".to_string()]).is_none());
+
+        // A conversation missing from the search index means it cannot be trusted.
+        let mut missing = sample_search_index(&entries);
+        missing.conversations.remove("conv_beta");
+        assert!(search_candidates(&missing, &entries, &["alpha".to_string()]).is_none());
+
+        // An unknown version is ignored.
+        let mut old = sample_search_index(&entries);
+        old.version = 0;
+        assert!(search_candidates(&old, &entries, &["alpha".to_string()]).is_none());
     }
 }
