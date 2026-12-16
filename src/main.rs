@@ -16,7 +16,7 @@ fn print_usage() {
     println!("  convo search <terms...> [--limit N] [--snippets N] [--metadata-only] [--json]");
     println!("  convo show <id> [--compact]");
     println!("  convo resume <id> [--last N|--all] [--max-chars N] [--json]");
-    println!("  convo reindex [--json]");
+    println!("  convo reindex [--train-dictionary] [--json]");
     println!("  convo schema [--compact]");
     println!("  convo help | --version");
     println!();
@@ -30,7 +30,9 @@ fn print_usage() {
     println!("  - run `convo schema` for the exact input JSON schema.");
     println!();
     println!("STORAGE");
-    println!("  $CONVO_DIR or ~/.convo (conversations/<id>.json.gz plus index.json.gz)");
+    println!("  $CONVO_DIR or ~/.convo");
+    println!("  conversations/<id>.json.zst (zstd) or <id>.json.gz (legacy gzip)");
+    println!("  index.json.gz, optional dictionary (trained by reindex --train-dictionary)");
 }
 
 /// Turn `--flag=value` into `--flag value` so command parsers only need one form.

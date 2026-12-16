@@ -31,6 +31,7 @@ convo search "resume budget" --json           # structured results
 convo resume <id> --last 20 --max-chars 16000 # context block
 convo show <id> --compact                     # full record as JSON
 convo reindex                                 # rebuild index from archives
+convo reindex --train-dictionary              # rebuild index + train zstd dictionary
 ```
 
 `save` also reads JSON from stdin when `--input` is omitted. Use `--input -`
@@ -95,7 +96,8 @@ Run `convo schema` for the machine-readable version.
 ├── conversations/
 │   ├── <id>.json.gz     # legacy gzip archive
 │   └── <id>.json.zst    # current zstd archive (default for new saves)
-└── index.json.gz         # gzip-compressed compact JSON index
+├── index.json.gz         # gzip-compressed compact JSON index
+└── dictionary            # optional trained zstd dictionary
 ```
 
 Set `CONVO_DIR` to use a different root. The index stores metadata only, so
@@ -115,19 +117,38 @@ archives coexist transparently:
 | Format | Extension | Default level | Notes |
 |--------|-----------|---------------|-------|
 | gzip   | `.json.gz` | 6             | Legacy format; still fully supported |
-| zstd   | `.json.zst` | 9             | Default for new archives; faster decode |
+| zstd   | `.json.zst` | 9            | Default for new archives; faster decode |
+| zstd-dict | `.json.zst` | 9          | zstd with a trained shared dictionary |
 
 ### Format selection
 
-- **New conversations** are written with the default format (zstd).
-- **Append / replace** preserves the existing archive's format, so an old
-  gzip archive stays gzip even after appending new turns.
+- **New conversations** are written with the default format: zstd, using the
+  shared dictionary when one exists (`zstd-dict`), otherwise plain zstd.
+- **Append / replace** preserves gzip archives as gzip. Zstd archives stay
+  zstd and pick up the dictionary when one is available.
 - **`reindex`** does not recompress archives; it reads whatever format is on
   disk. To migrate old gzip archives to zstd, replace each archive with a
   fresh `save --replace`.
 
 The `metadata.compression_used` field records which format each archive uses
-(`"gzip"` or `"zstd"`).
+(`"gzip"`, `"zstd"`, or `"zstd-dict"`).
+
+### Shared dictionary
+
+A zstd dictionary captures byte sequences common across all conversations
+(JSON scaffolding, role tags, recurring phrases), which shrinks each archive
+because per-file compression starts from that shared knowledge instead of
+scratch.
+
+```sh
+convo reindex --train-dictionary    # train from existing archives
+```
+
+Training needs at least 8 archives. The dictionary is written to
+`$CONVO_DIR/dictionary` and used automatically by later saves. Decompression
+tries without the dictionary first and retries with it, so archives written
+before (or after) training keep working. Delete the dictionary file to revert
+to plain zstd for new archives.
 
 ### Compression ratios (real data)
 
@@ -140,8 +161,14 @@ zstd-22: 2,439 bytes (40.1% of original)
 ```
 
 Per-file zstd matches gzip on single-archive ratio. The larger win as the
-corpus grows is cross-archive redundancy (shared JSON keys, role tags, project
-vocabulary), which is not yet exploited. See "Compression roadmap" below.
+corpus grows is cross-archive redundancy, which the shared dictionary
+addresses. On a small archive (315 bytes uncompressed) compressed against a
+dictionary trained from 8 sample archives:
+
+```
+plain zstd: 270 bytes
+zstd-dict:  118 bytes   (56% smaller)
+```
 
 ## Compression roadmap
 
@@ -151,14 +178,9 @@ The archive compression work is split into phases:
 |-------|--------|--------|---------|
 | 1 | ✅ Done | Compress `index.json` → `index.json.gz` (compact JSON + gzip) | ~55% smaller index |
 | 2 | ✅ Done | Archives: zstd + gzip, auto-detect, backward compatible | New archives use zstd; old gzip archives still load |
-| 2b | Planned | Shared zstd dictionary trained on the corpus | Exploits cross-archive redundancy |
+| 2b | ✅ Done | Shared zstd dictionary trained on the corpus | Exploits cross-archive redundancy |
 | 3 | Planned | Persistent inverted index for search | Avoid decompressing non-matching archives |
 | 4 | Planned | Solid rollups for old, read-only conversations | Best ratio for historical data |
-
-Phase 2b is the next step: training a zstd dictionary from a sample of your
-archives and using it for all new zstd writes. Because the dictionary is
-versioned and stored alongside the index, old archives continue to decompress
-without it.
 
 ## Agent skill
 

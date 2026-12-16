@@ -242,13 +242,15 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     storage::sanitize_id(&conversation.id)?;
 
     let root = storage::data_dir()?;
-    let existing = storage::try_load_conversation(&conversation.id)?;
+    let dictionary = storage::load_dictionary(&root)?;
+    let existing = storage::try_load_conversation(&conversation.id, dictionary.as_deref())?;
 
-    // Determine the format to write: preserve the existing archive's format on
-    // append/replace, otherwise use the default (zstd) for new conversations.
+    // Determine the format to write: preserve gzip archives as gzip; for
+    // zstd archives (plain or dictionary) use the dictionary when available.
     let write_format = match &existing {
-        Some((_, fmt)) => *fmt,
-        None => storage::CompressionFormat::DEFAULT,
+        Some((_, storage::CompressionFormat::Gzip)) => storage::CompressionFormat::Gzip,
+        Some(_) => storage::CompressionFormat::default_for_dictionary(dictionary.as_deref()),
+        None => storage::CompressionFormat::default_for_dictionary(dictionary.as_deref()),
     };
     let path = storage::conversation_path(&root, &conversation.id, write_format)?;
 
@@ -330,8 +332,11 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
         conversation.metadata.original_size_bytes = size;
     }
 
-    let (compressed, original_size, _fmt) =
-        storage::compress_conversation(&conversation, write_format)?;
+    let (compressed, original_size, _fmt) = storage::compress_conversation(
+        &conversation,
+        write_format,
+        dictionary.as_deref(),
+    )?;
 
     fs::create_dir_all(storage::conversations_dir(&root))?;
     storage::atomic_write(&path, &compressed)?;
@@ -370,9 +375,11 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
 
 pub fn reindex(args: &[String]) -> Result<(), io::Error> {
     let mut json_out = false;
+    let mut train_dictionary = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json_out = true,
+            "--train-dictionary" => train_dictionary = true,
             other => return Err(invalid(format!("unknown argument: {other}"))),
         }
     }
@@ -381,6 +388,26 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
     let dir = storage::conversations_dir(&root);
     let mut entries = Vec::new();
     let mut skipped = 0usize;
+    let mut trained = false;
+
+    // Optionally train a new dictionary from existing archives.
+    if train_dictionary {
+        match storage::train_dictionary(&root, 16_384) {
+            Ok(dict) if !dict.is_empty() => {
+                fs::create_dir_all(&root)?;
+                fs::write(storage::dictionary_path(&root), &dict)?;
+                trained = true;
+            }
+            Ok(_) => eprintln!(
+                "note: not enough archives to train a dictionary (need at least {})",
+                storage::MIN_DICTIONARY_SAMPLES
+            ),
+            Err(err) => eprintln!("warning: dictionary training failed: {err}"),
+        }
+    }
+
+    // Load after training so freshly trained dictionaries are used.
+    let dictionary = storage::load_dictionary(&root)?;
 
     match fs::read_dir(&dir) {
         Ok(read_dir) => {
@@ -396,7 +423,7 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
                     .trim_end_matches(".json.gz")
                     .trim_end_matches(".json.zst");
 
-                match storage::load_conversation(id) {
+                match storage::load_conversation(id, dictionary.as_deref()) {
                     Ok((conversation, _fmt)) => {
                         if conversation.id != id {
                             eprintln!(
@@ -442,6 +469,12 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
                 "reindexed": entries.len(),
                 "skipped": skipped,
                 "index": root.join("index.json.gz").display().to_string(),
+                "dictionary_trained": trained,
+                "dictionary": if storage::dictionary_path(&root).exists() {
+                    Some(storage::dictionary_path(&root).display().to_string())
+                } else {
+                    None
+                },
             })
         );
     } else {
@@ -451,6 +484,12 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
             root.display(),
             skipped
         );
+        if trained {
+            println!(
+                "trained dictionary at {}",
+                storage::dictionary_path(&root).display()
+            );
+        }
     }
     Ok(())
 }
@@ -638,6 +677,7 @@ pub fn search(args: &[String]) -> Result<(), io::Error> {
     }
 
     let root = storage::data_dir()?;
+    let dictionary = storage::load_dictionary(&root)?;
     let index = storage::load_index(&root)?;
     if index.is_empty() && storage::conversations_dir(&root).is_dir() {
         eprintln!("hint: index is empty; run `convo reindex`");
@@ -675,7 +715,7 @@ pub fn search(args: &[String]) -> Result<(), io::Error> {
         // (turn index, number of distinct query terms, role, content)
         let mut turn_matches: Vec<(usize, usize, String, String)> = Vec::new();
         if !metadata_only {
-            match storage::load_conversation(&entry.id) {
+            match storage::load_conversation(&entry.id, dictionary.as_deref()) {
                 Ok((loaded, _fmt)) => {
                     for (turn_index, turn) in loaded.turns.iter().enumerate() {
                         let lower = turn.content.to_lowercase();
@@ -825,7 +865,9 @@ pub fn show(args: &[String]) -> Result<(), io::Error> {
     }
 
     let id = id.ok_or_else(|| invalid("usage: convo show <id> [--compact]"))?;
-    let (conversation, _fmt) = storage::load_conversation(&id)?;
+    let root = storage::data_dir()?;
+    let dictionary = storage::load_dictionary(&root)?;
+    let (conversation, _fmt) = storage::load_conversation(&id, dictionary.as_deref())?;
     let output = if compact {
         serde_json::to_string(&conversation)
     } else {
@@ -926,7 +968,9 @@ pub fn resume(args: &[String]) -> Result<(), io::Error> {
 
     let id =
         id.ok_or_else(|| invalid("usage: convo resume <id> [--last N] [--max-chars N] [--json]"))?;
-    let (conversation, _fmt) = storage::load_conversation(&id)?;
+    let root = storage::data_dir()?;
+    let dictionary = storage::load_dictionary(&root)?;
+    let (conversation, _fmt) = storage::load_conversation(&id, dictionary.as_deref())?;
 
     let total_turns = conversation.turns.len();
     let (turns, truncated) = build_resume_turns(&conversation.turns, last, max_chars);

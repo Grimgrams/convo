@@ -293,3 +293,85 @@ fn resume_truncates_the_newest_turn_when_needed() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trains_dictionary_and_roundtrips_zstd_dict_archives() {
+    let dir = temp_dir("dictionary");
+
+    // Train needs at least MIN_DICTIONARY_SAMPLES archives.
+    for i in 0..8 {
+        let input = write_json(
+            &dir,
+            &format!("conv_{i}.json"),
+            &json!({
+                "id": format!("conv_dict_{i}"),
+                "metadata": {"timestamp": "2026-12-15T22:00:00Z"},
+                "turns": [
+                    {"role": "user", "content": format!("Question {i} about compression dictionaries for conversation archives")},
+                    {"role": "assistant", "content": format!("Answer {i}: a shared dictionary seeds the compression window with common sequences from the corpus")}
+                ],
+                "summary": format!("Sample conversation {i} about dictionary compression"),
+                "keywords": ["compression", "dictionary"]
+            }),
+        );
+        let out = convo(&dir, &["save", "--input", input.to_str().unwrap(), "--quiet"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+
+    let out = convo(&dir, &["reindex", "--train-dictionary", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let receipt = parse_stdout(&out);
+    assert_eq!(receipt["dictionary_trained"], true);
+    assert!(dir.join("store/dictionary").exists());
+
+    // A new save now uses zstd-dict, and must round-trip through show/resume.
+    let input = write_json(
+        &dir,
+        "conv_new.json",
+        &json!({
+            "id": "conv_dict_new",
+            "metadata": {"timestamp": "2026-12-15T23:00:00Z"},
+            "turns": [
+                {"role": "user", "content": "This archive is compressed with the shared dictionary"},
+                {"role": "assistant", "content": "It should decompress transparently on read"}
+            ],
+            "summary": "Dictionary-compressed archive",
+            "keywords": ["dictionary"]
+        }),
+    );
+    let out = convo(&dir, &["save", "--input", input.to_str().unwrap(), "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = convo(&dir, &["show", "conv_dict_new"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let shown = parse_stdout(&out);
+    assert_eq!(shown["metadata"]["compression_used"], "zstd-dict");
+
+    let out = convo(&dir, &["resume", "conv_dict_new", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let resume = parse_stdout(&out);
+    assert_eq!(resume["shown_turns"].as_u64(), Some(2));
+
+    // Appending to a dictionary archive must preserve readability.
+    let delta = write_json(
+        &dir,
+        "delta.json",
+        &json!({
+            "id": "conv_dict_new",
+            "metadata": {"timestamp": "2026-12-15T23:30:00Z"},
+            "turns": [{"role": "user", "content": "Appended turn"}],
+            "summary": "",
+            "keywords": []
+        }),
+    );
+    let out = convo(
+        &dir,
+        &["save", "--append", "--input", delta.to_str().unwrap(), "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let receipt = parse_stdout(&out);
+    assert_eq!(receipt["status"], "updated");
+    assert_eq!(receipt["total_turns"].as_u64(), Some(3));
+
+    let _ = fs::remove_dir_all(&dir);
+}
