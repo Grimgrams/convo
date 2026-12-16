@@ -480,6 +480,72 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
         Err(err) => return Err(err),
     }
 
+    // Rollup segments hold conversations whose standalone files were removed.
+    // Standalone archives win when an id appears in both (a rolled-up
+    // conversation that was appended to gets materialized back).
+    let mut seen_ids: std::collections::BTreeSet<String> =
+        entries.iter().map(|entry| entry.id.clone()).collect();
+    match fs::read_dir(storage::segments_dir(&root)) {
+        Ok(read_dir) => {
+            for item in read_dir {
+                let path = item?.path();
+                let file_name = match path.file_name().and_then(|name| name.to_str()) {
+                    Some(name) if name.ends_with(".jsonl.zst") => name.to_string(),
+                    _ => continue,
+                };
+                let relative = format!("segments/{file_name}");
+                let compressed = fs::read(&path)?;
+                let segment_size = compressed.len();
+                let (raw, _fmt) = match storage::decompress_segment(
+                    &compressed,
+                    dictionary.as_deref(),
+                ) {
+                    Ok(decoded) => decoded,
+                    Err(err) => {
+                        eprintln!("warning: skipping {relative}: {err}");
+                        skipped += 1;
+                        continue;
+                    }
+                };
+
+                for line in raw.split(|byte| *byte == b'\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let conversation: Conversation = match serde_json::from_slice(line) {
+                        Ok(conversation) => conversation,
+                        Err(err) => {
+                            eprintln!("warning: skipping a record in {relative}: {err}");
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    if !seen_ids.insert(conversation.id.clone()) {
+                        // A standalone archive (or an earlier segment) already
+                        // covers this id; keep that copy.
+                        continue;
+                    }
+                    search_index.conversations.insert(
+                        conversation.id.clone(),
+                        storage::conversation_tokens(&conversation),
+                    );
+                    entries.push(IndexEntry {
+                        id: conversation.id.clone(),
+                        timestamp: conversation.metadata.timestamp.clone(),
+                        updated_at: conversation.metadata.updated_at.clone(),
+                        total_turns: conversation.turns.len(),
+                        summary: conversation.summary.clone(),
+                        keywords: conversation.keywords.clone(),
+                        file: relative.clone(),
+                        original_size_bytes: conversation.metadata.original_size_bytes,
+                        compressed_size_bytes: segment_size,
+                    });
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     entries.sort_by(|a, b| b.activity_timestamp().cmp(a.activity_timestamp()));
     storage::save_index(&root, &entries)?;
     search_index.fingerprint = storage::index_fingerprint(&entries);
@@ -531,6 +597,182 @@ fn print_entry(entry: &IndexEntry) {
     if !entry.keywords.is_empty() {
         println!("  keywords: {}", entry.keywords.join(", "));
     }
+}
+
+/// Pack old conversations into solid segments, deleting the originals.
+///
+/// Segment entries stay readable through the index; appending to one
+/// materializes it back into a standalone archive.
+pub fn rollup(args: &[String]) -> Result<(), io::Error> {
+    let mut older_than: Option<String> = None;
+    let mut all = false;
+    let mut block_size = 64usize;
+    let mut dry_run = false;
+    let mut json_out = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--older-than" => older_than = Some(parse_value(args, &mut i, "--older-than")?),
+            "--block-size" => {
+                let value = parse_value(args, &mut i, "--block-size")?;
+                block_size = parse_usize(&value, "--block-size")?;
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => json_out = true,
+            other => return Err(invalid(format!("unknown argument: {other}"))),
+        }
+        i += 1;
+    }
+
+    if block_size == 0 {
+        return Err(invalid("--block-size must be at least 1"));
+    }
+    if !all && older_than.is_none() {
+        return Err(invalid(
+            "usage: convo rollup (--older-than <ISO8601 UTC> | --all) [--block-size N] [--dry-run] [--json]",
+        ));
+    }
+    // Timestamps are ISO 8601 UTC strings, so lexicographic order is chronological.
+    let cutoff = older_than.unwrap_or_else(|| "9999".to_string());
+
+    let root = storage::data_dir()?;
+    let dictionary = storage::load_dictionary(&root)?;
+    let mut index = storage::load_index(&root)?;
+
+    // Candidates: standalone conversations older than the cutoff, oldest first.
+    let mut selected: Vec<IndexEntry> = index
+        .iter()
+        .filter(|entry| {
+            !storage::is_segment_file(&entry.file) && entry.activity_timestamp() < cutoff.as_str()
+        })
+        .cloned()
+        .collect();
+    selected.sort_by(|a, b| a.activity_timestamp().cmp(b.activity_timestamp()));
+
+    if selected.is_empty() {
+        if json_out {
+            println!("{}", json!({"rolled_up": 0, "segments": []}));
+        } else {
+            println!("nothing to roll up");
+        }
+        return Ok(());
+    }
+
+    if dry_run {
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "would_roll_up": selected.len(),
+                    "conversations": selected.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
+                })
+            );
+        } else {
+            for entry in &selected {
+                println!(
+                    "would roll up {} ({})",
+                    entry.id,
+                    entry.activity_timestamp()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+        .as_millis();
+
+    let mut rolled_up = 0usize;
+    let mut segments: Vec<String> = Vec::new();
+
+    for (block_index, block) in selected.chunks(block_size).enumerate() {
+        // Load everything first so a failure cannot lose data.
+        let mut loaded = Vec::with_capacity(block.len());
+        for entry in block {
+            match storage::load_entry_conversation(&root, entry, dictionary.as_deref()) {
+                Ok((conversation, _fmt)) => loaded.push(conversation),
+                Err(err) => eprintln!("warning: skipping {}: {err}", entry.id),
+            }
+        }
+        if loaded.is_empty() {
+            continue;
+        }
+
+        let (compressed, _raw_len) = storage::compress_segment(&loaded, dictionary.as_deref())?;
+        let file_name = format!("seg-{now}-{block_index}.jsonl.zst");
+        let relative = format!("segments/{file_name}");
+        let segment_path = storage::segments_dir(&root).join(&file_name);
+        fs::create_dir_all(storage::segments_dir(&root))?;
+        storage::atomic_write(&segment_path, &compressed)?;
+
+        // Verify the segment reads back before removing the originals.
+        let written = fs::read(&segment_path)?;
+        let (raw, _fmt) = storage::decompress_segment(&written, dictionary.as_deref())?;
+        let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for line in raw.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let conversation: Conversation = serde_json::from_slice(line)
+                .map_err(|e| invalid_data(format!("segment {relative} is corrupt: {e}")))?;
+            found.insert(conversation.id);
+        }
+        let expected: std::collections::BTreeSet<String> =
+            loaded.iter().map(|conversation| conversation.id.clone()).collect();
+        if found != expected {
+            return Err(invalid_data(format!(
+                "segment verification failed for {relative}; originals were kept"
+            )));
+        }
+
+        // Only now remove the originals and repoint the index.
+        for conversation in &loaded {
+            if let Some((path, _fmt)) =
+                storage::find_conversation_path(&root, &conversation.id)?
+            {
+                fs::remove_file(path)?;
+            }
+        }
+        let segment_size = written.len();
+        let ids: std::collections::BTreeSet<&String> =
+            loaded.iter().map(|conversation| &conversation.id).collect();
+        for entry in index.iter_mut() {
+            if ids.contains(&entry.id) {
+                entry.file = relative.clone();
+                entry.compressed_size_bytes = segment_size;
+            }
+        }
+        segments.push(relative);
+        rolled_up += loaded.len();
+    }
+
+    storage::save_index(&root, &index)?;
+
+    // Entries changed size and location, so refresh the search index fingerprint.
+    if let Some(mut search_index) = storage::load_search_index(&root)? {
+        search_index.fingerprint = storage::index_fingerprint(&index);
+        storage::save_search_index(&root, &search_index)?;
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            json!({"rolled_up": rolled_up, "segments": segments})
+        );
+    } else {
+        println!(
+            "rolled up {rolled_up} conversation(s) into {} segment(s)",
+            segments.len()
+        );
+        for segment in &segments {
+            println!("  {segment}");
+        }
+    }
+    Ok(())
 }
 
 pub fn list(args: &[String]) -> Result<(), io::Error> {
@@ -758,7 +1000,7 @@ pub fn search(args: &[String]) -> Result<(), io::Error> {
         // (turn index, number of distinct query terms, role, content)
         let mut turn_matches: Vec<(usize, usize, String, String)> = Vec::new();
         if !metadata_only {
-            match storage::load_conversation(&entry.id, dictionary.as_deref()) {
+            match storage::load_entry_conversation(&root, entry, dictionary.as_deref()) {
                 Ok((loaded, _fmt)) => {
                     for (turn_index, turn) in loaded.turns.iter().enumerate() {
                         let lower = turn.content.to_lowercase();

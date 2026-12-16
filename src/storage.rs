@@ -132,6 +132,16 @@ pub fn conversation_path(root: &Path, id: &str, format: CompressionFormat) -> Re
     Ok(conversations_dir(root).join(format!("{id}.{}", format.extension())))
 }
 
+/// Directory holding solid rollup segments.
+pub fn segments_dir(root: &Path) -> PathBuf {
+    root.join("segments")
+}
+
+/// True when an index entry's file points into a rollup segment.
+pub fn is_segment_file(file: &str) -> bool {
+    file.starts_with("segments/")
+}
+
 /// Find an existing archive file for an id, trying the legacy gzip extension
 /// first, then the current zstd extension. Returns None if neither exists.
 pub fn find_conversation_path(root: &Path, id: &str) -> Result<Option<(PathBuf, CompressionFormat)>, io::Error> {
@@ -266,17 +276,131 @@ pub fn decompress_conversation(
 
 /// Try loading a conversation by id, returning None if it does not exist.
 ///
+/// Standalone archives are checked first; conversations rolled up into a
+/// segment are found through the index.
+///
 /// `dictionary` is optional zstd dictionary data used for decompression.
 pub fn try_load_conversation(
     id: &str,
     dictionary: Option<&[u8]>,
 ) -> Result<Option<(Conversation, CompressionFormat)>, io::Error> {
     let root = data_dir()?;
-    let Some((path, _format)) = find_conversation_path(&root, id)? else {
-        return Ok(None);
+    if let Some((path, _format)) = find_conversation_path(&root, id)? {
+        let compressed = fs::read(&path)?;
+        return decompress_conversation(&compressed, dictionary).map(Some);
+    }
+
+    // Maybe the conversation lives inside a rollup segment.
+    let index = load_index(&root)?;
+    match index
+        .iter()
+        .find(|entry| entry.id == id && is_segment_file(&entry.file))
+    {
+        Some(entry) => load_from_segment(&root, entry, dictionary).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Load a conversation named by an index entry, without touching index.json.
+///
+/// Use this in loops that already hold the index (for example search).
+pub fn load_entry_conversation(
+    root: &Path,
+    entry: &IndexEntry,
+    dictionary: Option<&[u8]>,
+) -> Result<(Conversation, CompressionFormat), io::Error> {
+    if is_segment_file(&entry.file) {
+        return load_from_segment(root, entry, dictionary);
+    }
+
+    let path = conversations_dir(root).join(&entry.file);
+    let compressed = match fs::read(&path) {
+        Ok(compressed) => compressed,
+        // The index may name an old extension after a manual rewrite; fall
+        // back to whatever archive exists for this id.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (fallback, _fmt) = find_conversation_path(root, &entry.id)?.ok_or(e)?;
+            fs::read(fallback)?
+        }
+        Err(e) => return Err(e),
     };
+    decompress_conversation(&compressed, dictionary)
+}
+
+/// Load a conversation from a rollup segment by finding it by id.
+fn load_from_segment(
+    root: &Path,
+    entry: &IndexEntry,
+    dictionary: Option<&[u8]>,
+) -> Result<(Conversation, CompressionFormat), io::Error> {
+    let path = root.join(&entry.file);
     let compressed = fs::read(&path)?;
-    decompress_conversation(&compressed, dictionary).map(Some)
+    let (raw, format) = decompress_segment(&compressed, dictionary)?;
+
+    for line in raw.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let conversation: Conversation = serde_json::from_slice(line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if conversation.id == entry.id {
+            return Ok((conversation, format));
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("conversation {} not found in segment {}", entry.id, entry.file),
+    ))
+}
+
+/// Decompress a segment frame, trying without then with the dictionary.
+pub fn decompress_segment(
+    compressed: &[u8],
+    dictionary: Option<&[u8]>,
+) -> Result<(Vec<u8>, CompressionFormat), io::Error> {
+    match zstd_decompress(compressed, None) {
+        Ok(raw) => Ok((raw, CompressionFormat::Zstd)),
+        Err(_) => {
+            let dict = dictionary.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "segment requires a dictionary that is not available",
+                )
+            })?;
+            let raw = zstd_decompress(compressed, Some(dict))?;
+            Ok((raw, CompressionFormat::ZstdDict))
+        }
+    }
+}
+
+/// Compress conversations into a solid segment frame: one JSON document per
+/// line, all in a single zstd frame so cross-conversation redundancy is shared.
+///
+/// Returns (compressed_bytes, uncompressed_jsonl_size).
+pub fn compress_segment(
+    conversations: &[Conversation],
+    dictionary: Option<&[u8]>,
+) -> Result<(Vec<u8>, usize), io::Error> {
+    let mut raw = Vec::new();
+    for conversation in conversations {
+        serde_json::to_writer(&mut raw, conversation)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        raw.push(b'\n');
+    }
+
+    let mut encoder = zstd::stream::write::Encoder::with_dictionary(
+        Vec::new(),
+        19,
+        dictionary.unwrap_or(&[]),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoder.write_all(&raw)?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    Ok((compressed, raw.len()))
 }
 
 /// Load a conversation by id.

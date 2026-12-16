@@ -17,6 +17,7 @@ fn print_usage() {
     println!("  convo show <id> [--compact]");
     println!("  convo resume <id> [--last N|--all] [--max-chars N] [--json]");
     println!("  convo reindex [--train-dictionary] [--json]");
+    println!("  convo rollup (--older-than <ISO8601> | --all) [--block-size N] [--dry-run] [--json]");
     println!("  convo schema [--compact]");
     println!("  convo help | --version");
     println!();
@@ -68,6 +69,7 @@ fn run() -> Result<(), io::Error> {
         Some("show") => commands::show(&args[1..]),
         Some("resume") => commands::resume(&args[1..]),
         Some("reindex") => commands::reindex(&args[1..]),
+        Some("rollup") => commands::rollup(&args[1..]),
         Some("schema") => commands::schema(&args[1..]),
         Some("-h" | "--help" | "help") => {
             print_usage();

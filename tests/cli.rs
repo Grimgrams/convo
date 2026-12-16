@@ -453,3 +453,98 @@ fn search_index_prunes_and_stays_in_sync() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rollup_packs_archives_and_keeps_them_readable() {
+    let dir = temp_dir("rollup");
+
+    for (id, animal) in [
+        ("conv_roll_a", "axolotl"),
+        ("conv_roll_b", "bilby"),
+        ("conv_roll_c", "capybara"),
+    ] {
+        let input = write_json(
+            &dir,
+            &format!("{id}.json"),
+            &json!({
+                "id": id,
+                "metadata": {"timestamp": "2026-12-15T22:00:00Z"},
+                "turns": [
+                    {"role": "user", "content": format!("Tell me about the {animal}")},
+                    {"role": "assistant", "content": format!("The {animal} is a distinctive animal")}
+                ],
+                "summary": format!("Facts about the {animal}"),
+                "keywords": [animal]
+            }),
+        );
+        let out = convo(&dir, &["save", "--input", input.to_str().unwrap(), "--quiet"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let out = convo(&dir, &["reindex", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Dry run must not change anything.
+    let out = convo(&dir, &["rollup", "--all", "--dry-run", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let receipt = parse_stdout(&out);
+    assert_eq!(receipt["would_roll_up"].as_u64(), Some(3));
+    assert!(dir.join("store/conversations/conv_roll_a.json.zst").exists());
+
+    // Roll up in blocks of two: three conversations -> two segments.
+    let out = convo(&dir, &["rollup", "--all", "--block-size", "2", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let receipt = parse_stdout(&out);
+    assert_eq!(receipt["rolled_up"].as_u64(), Some(3));
+    assert_eq!(receipt["segments"].as_array().unwrap().len(), 2);
+    assert!(!dir.join("store/conversations/conv_roll_a.json.zst").exists());
+
+    // Everything is still listable, showable and searchable.
+    let out = convo(&dir, &["list", "--limit", "0", "--json"]);
+    assert_eq!(parse_stdout(&out)["total"].as_u64(), Some(3));
+
+    for (id, animal) in [
+        ("conv_roll_a", "axolotl"),
+        ("conv_roll_b", "bilby"),
+        ("conv_roll_c", "capybara"),
+    ] {
+        let out = convo(&dir, &["show", id]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(parse_stdout(&out)["id"], id);
+
+        let out = convo(&dir, &["search", animal, "--json"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let value = parse_stdout(&out);
+        assert_eq!(value["total"].as_u64(), Some(1), "{animal}");
+        assert_eq!(value["results"][0]["id"], id);
+    }
+
+    // Appending to a rolled-up conversation materializes it back.
+    let delta = write_json(
+        &dir,
+        "delta.json",
+        &json!({
+            "id": "conv_roll_a",
+            "metadata": {"timestamp": "2026-12-16T00:00:00Z"},
+            "turns": [{"role": "user", "content": "One more axolotl fact"}],
+            "summary": "",
+            "keywords": []
+        }),
+    );
+    let out = convo(
+        &dir,
+        &["save", "--append", "--input", delta.to_str().unwrap(), "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let receipt = parse_stdout(&out);
+    assert_eq!(receipt["status"], "updated");
+    assert_eq!(receipt["total_turns"].as_u64(), Some(3));
+    assert!(dir.join("store/conversations/conv_roll_a.json.zst").exists());
+
+    // Reindexing must not resurrect the stale segment copy as a duplicate.
+    let out = convo(&dir, &["reindex", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = convo(&dir, &["list", "--limit", "0", "--json"]);
+    assert_eq!(parse_stdout(&out)["total"].as_u64(), Some(3));
+
+    let _ = fs::remove_dir_all(&dir);
+}

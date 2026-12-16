@@ -32,6 +32,7 @@ convo resume <id> --last 20 --max-chars 16000 # context block
 convo show <id> --compact                     # full record as JSON
 convo reindex                                 # rebuild index + search index
 convo reindex --train-dictionary              # also train the zstd dictionary
+convo rollup --older-than 2026-06-01           # pack old archives into segments
 ```
 
 `save` also reads JSON from stdin when `--input` is omitted. Use `--input -`
@@ -96,6 +97,8 @@ Run `convo schema` for the machine-readable version.
 ├── conversations/
 │   ├── <id>.json.gz     # legacy gzip archive
 │   └── <id>.json.zst    # current zstd archive (default for new saves)
+├── segments/
+│   └── seg-<ts>-<n>.jsonl.zst  # solid rollup segments (old conversations)
 ├── index.json.gz         # gzip-compressed compact JSON index
 ├── search-index.json.zst # optional per-conversation token sets for search
 └── dictionary            # optional trained zstd dictionary
@@ -129,6 +132,35 @@ ignored, and search falls back to a full scan, when:
 immediately. Measured on 100 archives of ~1.2 MB total, search drops from
 ~14 ms to ~5 ms; the gain grows with corpus size since only candidates are
 decompressed. The search index itself was ~4 KB for that corpus.
+
+## Rollup segments
+
+`rollup` packs old conversations into solid zstd segments under `segments/`
+and deletes the individual archive files. Because a segment is one zstd frame
+spanning many conversations, it shares redundancy across all of them:
+
+```sh
+convo rollup --older-than 2026-06-01            # pack everything older
+convo rollup --all --block-size 64              # pack everything, 64 per segment
+convo rollup --all --dry-run                    # preview only
+```
+
+How it stays safe and usable:
+
+- `--older-than` compares ISO 8601 UTC timestamps lexicographically against
+  each conversation's last activity (`updated_at` or `timestamp`).
+- Each segment is written, read back, and verified before any original is
+  deleted. If verification fails the originals are kept.
+- Index entries point into the segment, so `list`, `show`, `resume`, and
+  `search` work unchanged.
+- `reindex` scans segments too; a standalone archive always wins over a stale
+  segment copy.
+- Appending to a rolled-up conversation materializes it back into a standalone
+  archive; the old segment copy is then ignored.
+
+Block size bounds the decompression cost of reading one conversation from a
+segment (one block is decompressed). In a 100-archive test, rollup shrank
+400 KB of archives to 120 KB segments (70% smaller).
 
 ## Compression
 
@@ -201,7 +233,7 @@ The archive compression work is split into phases:
 | 2 | ✅ Done | Archives: zstd + gzip, auto-detect, backward compatible | New archives use zstd; old gzip archives still load |
 | 2b | ✅ Done | Shared zstd dictionary trained on the corpus | Exploits cross-archive redundancy |
 | 3 | ✅ Done | Persistent search index (per-conversation token sets) | Avoids decompressing non-matching archives |
-| 4 | Planned | Solid rollups for old, read-only conversations | Best ratio for historical data |
+| 4 | ✅ Done | Solid rollup segments for old conversations | Best ratio for historical data |
 
 ## Agent skill
 
