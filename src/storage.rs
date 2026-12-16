@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> Result<PathBuf, io::Error> {
     if let Ok(dir) = std::env::var("CONVO_DIR") {
-        return Ok(PathBuf::from(dir));
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
     }
     let home = std::env::var("HOME").map_err(|_| {
         io::Error::new(
@@ -45,6 +47,11 @@ pub fn sanitize_id(id: &str) -> Result<(), io::Error> {
     }
 }
 
+pub fn conversation_path(root: &Path, id: &str) -> Result<PathBuf, io::Error> {
+    sanitize_id(id)?;
+    Ok(conversations_dir(root).join(format!("{id}.json.gz")))
+}
+
 // --- Compression ---
 
 pub fn compress_conversation(conversation: &Conversation) -> Result<(Vec<u8>, usize), io::Error> {
@@ -68,14 +75,9 @@ pub fn decompress_conversation(compressed_data: &[u8]) -> Result<Conversation, i
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn conversation_path(id: &str) -> Result<PathBuf, io::Error> {
-    sanitize_id(id)?;
-    let root = data_dir()?;
-    Ok(conversations_dir(&root).join(format!("{id}.json.gz")))
-}
-
 pub fn try_load_conversation(id: &str) -> Result<Option<Conversation>, io::Error> {
-    let path = conversation_path(id)?;
+    let root = data_dir()?;
+    let path = conversation_path(&root, id)?;
     match fs::read(&path) {
         Ok(compressed) => decompress_conversation(&compressed).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -103,9 +105,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
 
 pub fn load_index(root: &Path) -> Result<Vec<IndexEntry>, io::Error> {
     match fs::read(index_path(root)) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -116,4 +117,29 @@ pub fn save_index(root: &Path, entries: &[IndexEntry]) -> Result<(), io::Error> 
     let bytes = serde_json::to_vec_pretty(entries)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     atomic_write(&index_path(root), &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_safe_ids() {
+        for id in ["conv_001", "conv-2026-12-15", "a.b_c"] {
+            assert!(sanitize_id(id).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn rejects_path_like_ids() {
+        for id in ["", ".", "..", "../x", "a/b", "a b"] {
+            assert!(sanitize_id(id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn builds_archive_path() {
+        let path = conversation_path(Path::new("/tmp/convo"), "conv_001").unwrap();
+        assert_eq!(path, Path::new("/tmp/convo/conversations/conv_001.json.gz"));
+    }
 }

@@ -1,14 +1,18 @@
 # convo
 
-Gzip-compressed conversation archive with fast search and resume.
+Conversation memory for LLM agents: gzip-compressed JSON archives with
+full-text search, matching snippets, and budgeted resume blocks.
 
-`convo` stores each chat as a gzip-compressed JSON file plus a lightweight
-`index.json`, so past conversations can be listed and searched without
-decompressing every archive.
+`convo` is built to be called by an agent, not a human. Commands are
+non-interactive, read JSON from stdin or a file, write data to stdout, and keep
+diagnostics on stderr. List/context commands support `--json`, and `resume`
+takes a character budget so the caller controls context size.
 
 ## Install
 
 ```sh
+cargo install --path .
+# or:
 cargo build --release
 cp target/release/convo ~/.local/bin/
 ```
@@ -16,16 +20,47 @@ cp target/release/convo ~/.local/bin/
 ## Usage
 
 ```sh
-convo save --input conversation.json     # create or replace
-convo save --append --input delta.json   # append new turns (duplicates skipped)
-convo list                               # list archives
-convo search <query>                     # search id, summary, keywords
-convo show <id>                          # full JSON
-convo resume <id>                        # paste-ready context block
+convo schema                                  # JSON Schema for conversation input
+convo save --input conversation.json          # create a new archive
+convo save --append --input delta.json        # append new turns
+convo save --replace --input conversation.json
+
+convo list --limit 20                         # recent archives
+convo search gzip compression                 # full-text search + snippets
+convo search "resume budget" --json           # structured results
+convo resume <id> --last 20 --max-chars 16000 # context block
+convo show <id> --compact                     # full record as JSON
+convo reindex                                 # rebuild index.json from archives
 ```
 
-`save` also reads JSON from stdin. Data lives in `~/.convo/` and can be
-overridden with `CONVO_DIR`.
+`save` also reads JSON from stdin when `--input` is omitted. Use `--input -`
+to force stdin. `0` means unlimited for `--limit`, `--last`, and `--max-chars`.
+
+### Why it is agent-first
+
+- **Content search, not just metadata.** `search` scans turn text, summaries,
+  ids, and keywords. Results include the matching turns and a compact snippet.
+- **Bounded context.** `resume` defaults to the last 20 turns and a 16,000
+  character transcript budget. Long turns are truncated with a visible marker.
+- **Safe updates.** A plain `save` refuses to overwrite an existing id. Use
+  `--append` for new turns or `--replace` for a deliberate full replacement.
+- **Structured output.** `--json` is available on `save`, `list`, `search`,
+  `resume`, and `reindex`. `show` always returns JSON; `--compact` removes
+  whitespace.
+- **Self-describing input.** `convo schema` prints the exact JSON Schema the
+  saver accepts.
+- **No interactive prompts or colour.** Failures go to stderr; data goes to
+  stdout.
+
+### Update semantics
+
+`save --append` compares the stored tail with the incoming head and skips the
+largest duplicate overlap. Appending the full transcript is safe; appending only
+the new turns is cheaper. An append with no new turns and no metadata changes
+returns `unchanged`.
+
+The original `metadata.timestamp` is preserved on append. The append time is
+stored in `metadata.updated_at` and used for recency ordering.
 
 ## Conversation JSON
 
@@ -37,13 +72,21 @@ overridden with `CONVO_DIR`.
     { "role": "user", "content": "..." },
     { "role": "assistant", "content": "..." }
   ],
-  "summary": "One-paragraph recall summary.",
+  "summary": "One-paragraph recall summary: goal, decisions, state, open threads.",
   "keywords": ["topic", "project"]
 }
 ```
 
-The CLI fills in `total_turns`, `original_size_bytes`, and `compression_used`.
-See `convo --help` for the command reference.
+- `id`: required; letters, digits, `-`, `_`, and `.` only.
+- `metadata.timestamp`: required; ISO 8601 UTC.
+- `turns`: required; at least one turn for a new or replaced conversation.
+  Roles are `user` and `assistant`.
+- `summary`: required; keep it useful for a future agent that has no transcript.
+- `keywords`: optional; concrete nouns and project names work best.
+- `total_turns`, `original_size_bytes`, `compression_used`, and `updated_at`
+  are CLI-managed. Omit them; they are overwritten on save.
+
+Run `convo schema` for the machine-readable version.
 
 ## Storage layout
 
@@ -54,8 +97,13 @@ See `convo --help` for the command reference.
 └── index.json
 ```
 
+Set `CONVO_DIR` to use a different root. The index stores metadata only, so
+`list` stays cheap. `search` decompresses archives when it needs turn content;
+use `--metadata-only` to skip that. If `index.json` is lost or stale, run
+`convo reindex` to rebuild it from the archive files.
+
 ## Agent skill
 
-An OpenCode skill is bundled at `.opencode/skills/convo/`.
-It teaches an agent to author conversation JSON, archive sessions with
-`convo save --append`, and recall them with `search`, `show`, and `resume`.
+An OpenCode skill is bundled at `.opencode/skills/convo/`. It teaches an agent
+when to save, how to append deltas, how to search before asking the user to
+repeat context, and how to build a budgeted resume block.

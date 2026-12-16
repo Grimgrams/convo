@@ -1,8 +1,8 @@
 [package]
 name = "convo"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
-description = "Gzip-compressed conversation archive with search and resume"
+description = "Conversation memory for LLM agents: gzip JSON, full-text search, budgeted resume"
 license = "MIT"
 
 [dependencies]

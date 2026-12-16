@@ -5,25 +5,48 @@ mod storage;
 use std::io;
 
 fn print_usage() {
-    println!("convo - gzip-compressed conversation archive");
+    println!(
+        "convo {} - conversation memory for LLM agents",
+        env!("CARGO_PKG_VERSION")
+    );
     println!();
-    println!("USAGE:");
-    println!("  convo save [--append] [--input <file.json>]  save or append JSON");
-    println!("  convo list                                   list saved conversations");
-    println!("  convo search <query>                         find by id, summary, or keyword");
-    println!("  convo show <id>                              print one conversation as JSON");
-    println!("  convo resume <id>                            print a context block to continue a chat");
+    println!("USAGE");
+    println!("  convo save [--append|--replace] [--input <file>] [--json] [--quiet]");
+    println!("  convo list [--limit N|--all] [--json]");
+    println!("  convo search <terms...> [--limit N] [--snippets N] [--metadata-only] [--json]");
+    println!("  convo show <id> [--compact]");
+    println!("  convo resume <id> [--last N|--all] [--max-chars N] [--json]");
+    println!("  convo reindex [--json]");
+    println!("  convo schema [--compact]");
+    println!("  convo help | --version");
     println!();
-    println!("Storage: $CONVO_DIR, or ~/.convo");
+    println!("AGENT NOTES");
+    println!("  - save reads JSON from stdin when --input is omitted; --input - also reads stdin.");
+    println!("  - Existing ids are protected: use --append or --replace.");
+    println!("  - search scans turn content and returns matching snippets.");
+    println!("  - resume defaults to the last 20 turns and a 16000-char transcript budget.");
+    println!("  - 0 means unlimited for --limit, --last, and --max-chars.");
+    println!("  - --json is available on save, list, search, resume, and reindex.");
+    println!("  - run `convo schema` for the exact input JSON schema.");
     println!();
-    println!("Conversation JSON:");
-    println!("  {{");
-    println!("    \"id\": \"conv_001\",");
-    println!("    \"metadata\": {{ \"timestamp\": \"2026-12-15T10:00:00Z\" }},");
-    println!("    \"turns\": [ {{ \"role\": \"user\", \"content\": \"...\" }} ],");
-    println!("    \"summary\": \"...\",");
-    println!("    \"keywords\": [\"...\"]");
-    println!("  }}");
+    println!("STORAGE");
+    println!("  $CONVO_DIR or ~/.convo (conversations/<id>.json.gz plus index.json)");
+}
+
+/// Turn `--flag=value` into `--flag value` so command parsers only need one form.
+fn normalize_args(args: Vec<String>) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for arg in args {
+        if let Some((name, value)) = arg.split_once('=') {
+            if name.starts_with("--") {
+                normalized.push(name.to_string());
+                normalized.push(value.to_string());
+                continue;
+            }
+        }
+        normalized.push(arg);
+    }
+    normalized
 }
 
 fn main() {
@@ -34,19 +57,33 @@ fn main() {
 }
 
 fn run() -> Result<(), io::Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = normalize_args(std::env::args().skip(1).collect());
 
     match args.first().map(String::as_str) {
         Some("save") => commands::save(&args[1..]),
-        Some("list") => commands::list(),
+        Some("list") => commands::list(&args[1..]),
         Some("search") => commands::search(&args[1..]),
         Some("show") => commands::show(&args[1..]),
         Some("resume") => commands::resume(&args[1..]),
+        Some("reindex") => commands::reindex(&args[1..]),
+        Some("schema") => commands::schema(&args[1..]),
         Some("-h" | "--help" | "help") => {
             print_usage();
             Ok(())
         }
-        _ => {
+        Some("-V" | "--version" | "version") => {
+            println!("convo {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(other) if other.starts_with('-') => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown option: {other}\nrun `convo help` for usage"),
+        )),
+        Some(other) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown command: {other}\nrun `convo help` for usage"),
+        )),
+        None => {
             print_usage();
             Ok(())
         }
