@@ -11,7 +11,7 @@ fn print_usage() {
     );
     println!();
     println!("USAGE");
-    println!("  convo save [--append|--replace] [--input <file>] [--json] [--quiet]");
+    println!("  convo save [--append|--replace] [--input <file>] [--format gzip|zstd|zstd-dict|brotli] [--json] [--quiet]");
     println!("  convo list [--limit N|--all] [--json]");
     println!("  convo search <terms...> [--limit N] [--snippets N] [--metadata-only] [--json]");
     println!("  convo show <id> [--compact]");

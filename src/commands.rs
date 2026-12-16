@@ -213,6 +213,7 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     let mut replace = false;
     let mut json_out = false;
     let mut quiet = false;
+    let mut forced_format: Option<storage::CompressionFormat> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -222,6 +223,20 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
             "--json" => json_out = true,
             "--quiet" | "-q" => quiet = true,
             "--input" | "-i" => input = Some(parse_value(args, &mut i, "--input")?),
+            "--format" => {
+                let value = parse_value(args, &mut i, "--format")?;
+                forced_format = Some(match value.as_str() {
+                    "gzip" => storage::CompressionFormat::Gzip,
+                    "zstd" => storage::CompressionFormat::Zstd,
+                    "zstd-dict" => storage::CompressionFormat::ZstdDict,
+                    "brotli" => storage::CompressionFormat::Brotli,
+                    other => {
+                        return Err(invalid(format!(
+                            "--format must be gzip, zstd, zstd-dict or brotli, got {other:?}"
+                        )))
+                    }
+                });
+            }
             other => return Err(invalid(format!("unknown argument: {other}"))),
         }
         i += 1;
@@ -244,15 +259,46 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
     let root = storage::data_dir()?;
     let dictionary = storage::load_dictionary(&root)?;
     let existing = storage::try_load_conversation(&conversation.id, dictionary.as_deref())?;
+    let existing_format = existing.as_ref().map(|(_, format)| *format);
 
-    // Determine the format to write: preserve gzip archives as gzip; for
-    // zstd archives (plain or dictionary) use the dictionary when available.
-    let write_format = match &existing {
-        Some((_, storage::CompressionFormat::Gzip)) => storage::CompressionFormat::Gzip,
-        Some(_) => storage::CompressionFormat::default_for_dictionary(dictionary.as_deref()),
-        None => storage::CompressionFormat::default_for_dictionary(dictionary.as_deref()),
+    // Determine the format to write: an explicit --format wins. Otherwise
+    // keep gzip/brotli archives as they are, keep zstd archives zstd (upgrading
+    // to zstd-dict when a dictionary appears), and for new conversations pick
+    // zstd-dict when a dictionary exists, else brotli (measured best without
+    // one).
+    let write_format = match forced_format {
+        Some(format) => format,
+        None => match existing_format {
+            Some(storage::CompressionFormat::Gzip) => storage::CompressionFormat::Gzip,
+            Some(storage::CompressionFormat::Brotli) => storage::CompressionFormat::Brotli,
+            Some(storage::CompressionFormat::Zstd | storage::CompressionFormat::ZstdDict) => {
+                if dictionary.is_some() {
+                    storage::CompressionFormat::ZstdDict
+                } else {
+                    storage::CompressionFormat::Zstd
+                }
+            }
+            None => {
+                if dictionary.is_some() {
+                    storage::CompressionFormat::ZstdDict
+                } else {
+                    storage::CompressionFormat::Brotli
+                }
+            }
+        },
     };
+    if write_format == storage::CompressionFormat::ZstdDict && dictionary.is_none() {
+        return Err(invalid(
+            "--format zstd-dict requires a trained dictionary (run `convo reindex --train-dictionary`)",
+        ));
+    }
     let path = storage::conversation_path(&root, &conversation.id, write_format)?;
+    // When the format changes the file extension may change too; the old file
+    // is removed after the new one is written.
+    let old_path = match existing_format {
+        Some(format) => Some(storage::conversation_path(&root, &conversation.id, format)?),
+        None => None,
+    };
 
     // Appending to an existing archive may carry only a summary/keyword update,
     // but a new conversation still needs real content.
@@ -340,6 +386,12 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
 
     fs::create_dir_all(storage::conversations_dir(&root))?;
     storage::atomic_write(&path, &compressed)?;
+    // If the format (and therefore extension) changed, drop the old file.
+    if let Some(old_path) = &old_path {
+        if old_path != &path {
+            fs::remove_file(old_path)?;
+        }
+    }
 
     let entry = IndexEntry {
         id: conversation.id.clone(),
@@ -348,7 +400,7 @@ pub fn save(args: &[String]) -> Result<(), io::Error> {
         total_turns: conversation.metadata.total_turns,
         summary: conversation.summary.clone(),
         keywords: conversation.keywords.clone(),
-        file: format!("{}.{}", conversation.id, write_format.extension()),
+        file: storage::archive_file_name(&conversation.id, write_format),
         original_size_bytes: original_size,
         compressed_size_bytes: compressed.len(),
     };
@@ -431,14 +483,13 @@ pub fn reindex(args: &[String]) -> Result<(), io::Error> {
             for item in read_dir {
                 let path = item?.path();
                 let file_name = match path.file_name().and_then(|name| name.to_str()) {
-                    Some(name) if name.ends_with(".json.gz") || name.ends_with(".json.zst") => {
-                        name.to_string()
-                    }
-                    _ => continue,
+                    Some(name) => name.to_string(),
+                    None => continue,
                 };
-                let id = file_name
-                    .trim_end_matches(".json.gz")
-                    .trim_end_matches(".json.zst");
+                let id = match storage::archive_id(&file_name) {
+                    Some(id) => id,
+                    None => continue,
+                };
 
                 match storage::load_conversation(id, dictionary.as_deref()) {
                     Ok((conversation, _fmt)) => {

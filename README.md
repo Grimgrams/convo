@@ -164,27 +164,30 @@ segment (one block is decompressed). In a 100-archive test, rollup shrank
 
 ## Compression
 
-Archives support two on-disk formats, auto-detected by magic bytes so mixed
+Archives support three on-disk formats, auto-detected on read so mixed
 archives coexist transparently:
 
 | Format | Extension | Default level | Notes |
 |--------|-----------|---------------|-------|
 | gzip   | `.json.gz` | 6             | Legacy format; still fully supported |
-| zstd   | `.json.zst` | 9            | Default for new archives; faster decode |
-| zstd-dict | `.json.zst` | 9          | zstd with a trained shared dictionary |
+| zstd   | `.json.zst` | 9            | Fast decode; dictionary-capable |
+| brotli | `.json.br` | 11            | Smallest without a dictionary |
 
 ### Format selection
 
-- **New conversations** are written with the default format: zstd, using the
-  shared dictionary when one exists (`zstd-dict`), otherwise plain zstd.
-- **Append / replace** preserves gzip archives as gzip. Zstd archives stay
-  zstd and pick up the dictionary when one is available.
+- **New conversations** use zstd with the shared dictionary when one exists
+  (`zstd-dict`), otherwise brotli, which measured smallest without one.
+- **Append / replace** keeps gzip and brotli archives in their format. Zstd
+  archives stay zstd and pick up the dictionary once one exists.
+- **`--format gzip|zstd|zstd-dict|brotli`** forces a format. When the format
+  changes the extension, the old file is removed after the new one is written,
+  which makes `save --replace --format ...` a migration tool.
 - **`reindex`** does not recompress archives; it reads whatever format is on
-  disk. To migrate old gzip archives to zstd, replace each archive with a
-  fresh `save --replace`.
+  disk.
 
 The `metadata.compression_used` field records which format each archive uses
-(`"gzip"`, `"zstd"`, or `"zstd-dict"`).
+(`"gzip"`, `"zstd"`, `"zstd-dict"`, or `"brotli"`). Brotli has no magic bytes,
+so it is recognized as the fallback when the gzip/zstd magic does not match.
 
 ### Shared dictionary
 
@@ -208,19 +211,20 @@ to plain zstd for new archives.
 On a sample conversation archive (6,087 bytes uncompressed):
 
 ```
-gzip-6: 2,477 bytes (40.7% of original)
-zstd-9: 2,482 bytes (40.8% of original)
-zstd-22: 2,439 bytes (40.1% of original)
+gzip-9:    2,514 bytes (41.3% of original)
+zstd-19:   2,444 bytes (40.1% of original)
+xz-9e:     2,540 bytes (41.7% of original)
+brotli-11: 2,014 bytes (33.1% of original)
 ```
 
-Per-file zstd matches gzip on single-archive ratio. The larger win as the
-corpus grows is cross-archive redundancy, which the shared dictionary
-addresses. On a small archive (315 bytes uncompressed) compressed against a
-dictionary trained from 8 sample archives:
+Brotli finds roughly 18% more than zstd on conversation text. With a shared
+dictionary (trained from a small corpus, on a 2,964-byte conversation):
 
 ```
-plain zstd: 270 bytes
-zstd-dict:  118 bytes   (56% smaller)
+gzip:       751 bytes
+zstd:       734 bytes
+brotli-11:  598 bytes
+zstd-dict:  508 bytes   (smallest with a dictionary)
 ```
 
 ## Compression roadmap
@@ -234,6 +238,7 @@ The archive compression work is split into phases:
 | 2b | ✅ Done | Shared zstd dictionary trained on the corpus | Exploits cross-archive redundancy |
 | 3 | ✅ Done | Persistent search index (per-conversation token sets) | Avoids decompressing non-matching archives |
 | 4 | ✅ Done | Solid rollup segments for old conversations | Best ratio for historical data |
+| 5 | ✅ Done | Brotli format (quality 11) + `--format` flag | ~18% smaller than zstd; baseline for research |
 
 ## Agent skill
 

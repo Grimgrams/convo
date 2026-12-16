@@ -25,24 +25,18 @@ pub enum CompressionFormat {
     Gzip,
     Zstd,
     ZstdDict,
+    Brotli,
 }
 
 impl CompressionFormat {
-    /// Default format for newly written archives: zstd with dictionary if one
-    /// exists, otherwise plain zstd.
-    pub fn default_for_dictionary(dictionary: Option<&[u8]>) -> CompressionFormat {
-        if dictionary.is_some() {
-            CompressionFormat::ZstdDict
-        } else {
-            CompressionFormat::Zstd
-        }
-    }
-
     /// Detect the format from the first bytes of a compressed blob.
     ///
     /// Zstd frames compressed with or without a dictionary share the same magic
     /// bytes, so both are reported as `CompressionFormat::Zstd`. The caller
     /// should attempt decompression without a dictionary first, then with one.
+    ///
+    /// Brotli has no magic bytes and is never returned here; callers fall back
+    /// to brotli when nothing else matches.
     pub fn detect(data: &[u8]) -> Option<CompressionFormat> {
         if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
             return Some(CompressionFormat::Gzip);
@@ -62,6 +56,7 @@ impl CompressionFormat {
         match self {
             CompressionFormat::Gzip => "json.gz",
             CompressionFormat::Zstd | CompressionFormat::ZstdDict => "json.zst",
+            CompressionFormat::Brotli => "json.br",
         }
     }
 
@@ -70,6 +65,7 @@ impl CompressionFormat {
             CompressionFormat::Gzip => "gzip",
             CompressionFormat::Zstd => "zstd",
             CompressionFormat::ZstdDict => "zstd-dict",
+            CompressionFormat::Brotli => "brotli",
         }
     }
 }
@@ -129,7 +125,7 @@ pub fn sanitize_id(id: &str) -> Result<(), io::Error> {
 
 pub fn conversation_path(root: &Path, id: &str, format: CompressionFormat) -> Result<PathBuf, io::Error> {
     sanitize_id(id)?;
-    Ok(conversations_dir(root).join(format!("{id}.{}", format.extension())))
+    Ok(conversations_dir(root).join(archive_file_name(id, format)))
 }
 
 /// Directory holding solid rollup segments.
@@ -142,17 +138,34 @@ pub fn is_segment_file(file: &str) -> bool {
     file.starts_with("segments/")
 }
 
+/// Archive file name (no directory) for a conversation id.
+pub fn archive_file_name(id: &str, format: CompressionFormat) -> String {
+    format!("{id}.{}", format.extension())
+}
+
+/// Strip a known archive extension from a file name, returning the id.
+pub fn archive_id(file_name: &str) -> Option<&str> {
+    for extension in [".json.gz", ".json.zst", ".json.br"] {
+        if let Some(id) = file_name.strip_suffix(extension) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// Find an existing archive file for an id, trying the legacy gzip extension
-/// first, then the current zstd extension. Returns None if neither exists.
+/// first, then zstd, then brotli. Returns None if none exists.
 pub fn find_conversation_path(root: &Path, id: &str) -> Result<Option<(PathBuf, CompressionFormat)>, io::Error> {
     sanitize_id(id)?;
-    let gz_path = conversation_path(root, id, CompressionFormat::Gzip)?;
-    if gz_path.exists() {
-        return Ok(Some((gz_path, CompressionFormat::Gzip)));
-    }
-    let zst_path = conversation_path(root, id, CompressionFormat::Zstd)?;
-    if zst_path.exists() {
-        return Ok(Some((zst_path, CompressionFormat::Zstd)));
+    for format in [
+        CompressionFormat::Gzip,
+        CompressionFormat::Zstd,
+        CompressionFormat::Brotli,
+    ] {
+        let path = conversation_path(root, id, format)?;
+        if path.exists() {
+            return Ok(Some((path, format)));
+        }
     }
     Ok(None)
 }
@@ -205,9 +218,26 @@ pub fn compress_conversation(
                 io::Error::new(io::ErrorKind::InvalidData, e)
             })?
         }
+        CompressionFormat::Brotli => brotli_compress(&json_bytes, 11)?,
     };
 
     Ok((compressed, original_size, format))
+}
+
+/// Compress with brotli at the given quality (11 = maximum).
+fn brotli_compress(data: &[u8], quality: u32) -> io::Result<Vec<u8>> {
+    let mut writer = brotli::CompressorWriter::new(Vec::new(), 4096, quality, 22);
+    writer.write_all(data)?;
+    writer.flush()?;
+    Ok(writer.into_inner())
+}
+
+/// One brotli decompression attempt.
+fn brotli_decompress(data: &[u8]) -> io::Result<Vec<u8>> {
+    let mut decoder = brotli::Decompressor::new(data, 4096);
+    let mut buf = Vec::new();
+    decoder.read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// One zstd decompression attempt, optionally with a dictionary.
@@ -221,24 +251,21 @@ fn zstd_decompress(data: &[u8], dictionary: Option<&[u8]>) -> io::Result<Vec<u8>
     Ok(buf)
 }
 
-/// Decompress a conversation archive, auto-detecting the format from magic bytes.
+/// Decompress a conversation archive, auto-detecting the format.
 ///
 /// `dictionary` is optional zstd dictionary data; used if the frame requires it.
 ///
 /// Returns (decompressed_conversation, detected_format).
 ///
-/// Decompression strategy for zstd frames: try without a dictionary first
-/// (handles old plain-zstd archives), then with a dictionary (handles
-/// zstd-dict archives). Gzip frames are always decompressed without a dictionary.
+/// Gzip and zstd are recognized by magic bytes; zstd frames are tried without
+/// a dictionary first, then with one. Anything else is attempted as brotli,
+/// which has no magic bytes of its own.
 pub fn decompress_conversation(
     compressed_data: &[u8],
     dictionary: Option<&[u8]>,
 ) -> Result<(Conversation, CompressionFormat), io::Error> {
-    let format = CompressionFormat::detect(compressed_data)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unrecognized archive format"))?;
-
-    let (decompressed_bytes, actual_format) = match format {
-        CompressionFormat::Gzip => {
+    let (decompressed_bytes, actual_format) = match CompressionFormat::detect(compressed_data) {
+        Some(CompressionFormat::Gzip) => {
             let mut decoder = GzDecoder::new(compressed_data)?;
             let mut buf = Vec::new();
             decoder.read_to_end(&mut buf)?;
@@ -246,7 +273,7 @@ pub fn decompress_conversation(
         }
         // detect() reports zstd-family frames as Zstd (dict and non-dict share
         // magic bytes); try without a dictionary first, then with one.
-        CompressionFormat::Zstd | CompressionFormat::ZstdDict => {
+        Some(CompressionFormat::Zstd) => {
             // Try plain zstd first (handles archives written without a dictionary).
             // The dictionary mismatch error surfaces during read, not at
             // decoder creation, so the whole attempt must be retried.
@@ -266,6 +293,8 @@ pub fn decompress_conversation(
                 }
             }
         }
+        // No known magic: brotli (or garbage, which the decoder rejects).
+        _ => (brotli_decompress(compressed_data)?, CompressionFormat::Brotli),
     };
 
     let conversation = serde_json::from_slice(&decompressed_bytes)
@@ -446,16 +475,13 @@ pub fn train_dictionary(root: &Path, max_size: usize) -> Result<Vec<u8>, io::Err
             for item in read_dir.flatten() {
                 let path = item.path();
                 let file_name = match path.file_name().and_then(|name| name.to_str()) {
-                    Some(name)
-                        if name.ends_with(".json.gz") || name.ends_with(".json.zst") =>
-                    {
-                        name
-                    }
-                    _ => continue,
+                    Some(name) => name,
+                    None => continue,
                 };
-                let id = file_name
-                    .trim_end_matches(".json.gz")
-                    .trim_end_matches(".json.zst");
+                let id = match archive_id(file_name) {
+                    Some(id) => id,
+                    None => continue,
+                };
 
                 match try_load_conversation(id, existing_dictionary.as_deref()) {
                     Ok(Some((conversation, _fmt))) => {
@@ -828,6 +854,29 @@ mod tests {
             .expect("decompress");
         assert_eq!(detected, CompressionFormat::Zstd);
         assert_eq!(loaded.turns, conversation.turns);
+    }
+
+    #[test]
+    fn brotli_roundtrip() {
+        let conversation = sample_conversation();
+        let (compressed, _, format) =
+            compress_conversation(&conversation, CompressionFormat::Brotli, None)
+                .expect("compress");
+        assert_eq!(format, CompressionFormat::Brotli);
+
+        // Brotli has no magic bytes; decompression falls back to it.
+        let (loaded, detected) =
+            decompress_conversation(&compressed, None).expect("decompress");
+        assert_eq!(detected, CompressionFormat::Brotli);
+        assert_eq!(loaded.turns, conversation.turns);
+    }
+
+    #[test]
+    fn archive_id_strips_every_known_extension() {
+        assert_eq!(archive_id("conv_a.json.gz"), Some("conv_a"));
+        assert_eq!(archive_id("conv_a.json.zst"), Some("conv_a"));
+        assert_eq!(archive_id("conv_a.json.br"), Some("conv_a"));
+        assert_eq!(archive_id("conv_a.txt"), None);
     }
 
     fn sample_entry(id: &str) -> IndexEntry {

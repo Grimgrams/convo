@@ -43,6 +43,83 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
+/// Any standalone archive file for an id, regardless of compression format.
+fn standalone_archive(dir: &Path, id: &str) -> Option<PathBuf> {
+    ["json.gz", "json.zst", "json.br"]
+        .iter()
+        .map(|ext| dir.join(format!("store/conversations/{id}.{ext}")))
+        .find(|path| path.exists())
+}
+
+#[test]
+fn format_flag_migrates_and_roundtrips() {
+    let dir = temp_dir("format");
+    let input = write_json(
+        &dir,
+        "conv.json",
+        &json!({
+            "id": "conv_fmt",
+            "metadata": {"timestamp": "2026-12-15T22:00:00Z"},
+            "turns": [
+                {"role": "user", "content": "Which format should this archive use?"},
+                {"role": "assistant", "content": "Whichever wins on size, brotli or zstd."}
+            ],
+            "summary": "Format switching",
+            "keywords": ["format"]
+        }),
+    );
+
+    let out = convo(
+        &dir,
+        &["save", "--input", input.to_str().unwrap(), "--format", "gzip", "--quiet"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(dir.join("store/conversations/conv_fmt.json.gz").exists());
+
+    // Replacing with another format must remove the old file.
+    let out = convo(
+        &dir,
+        &["save", "--replace", "--input", input.to_str().unwrap(), "--format", "brotli", "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!dir.join("store/conversations/conv_fmt.json.gz").exists());
+    assert!(dir.join("store/conversations/conv_fmt.json.br").exists());
+
+    // Reads and appends keep working on the brotli archive.
+    let out = convo(&dir, &["show", "conv_fmt"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(parse_stdout(&out)["metadata"]["compression_used"], "brotli");
+
+    let delta = write_json(
+        &dir,
+        "delta.json",
+        &json!({
+            "id": "conv_fmt",
+            "metadata": {"timestamp": "2026-12-15T23:00:00Z"},
+            "turns": [{"role": "user", "content": "An appended turn"}],
+            "summary": "",
+            "keywords": []
+        }),
+    );
+    let out = convo(
+        &dir,
+        &["save", "--append", "--input", delta.to_str().unwrap(), "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(parse_stdout(&out)["total_turns"].as_u64(), Some(3));
+    assert!(dir.join("store/conversations/conv_fmt.json.br").exists());
+
+    // zstd-dict without a dictionary is rejected.
+    let out = convo(
+        &dir,
+        &["save", "--input", input.to_str().unwrap(), "--format", "zstd-dict"],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("requires a trained dictionary"), "{}", stderr(&out));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn save_search_resume_roundtrip() {
     let dir = temp_dir("roundtrip");
@@ -488,7 +565,7 @@ fn rollup_packs_archives_and_keeps_them_readable() {
     assert!(out.status.success(), "{}", stderr(&out));
     let receipt = parse_stdout(&out);
     assert_eq!(receipt["would_roll_up"].as_u64(), Some(3));
-    assert!(dir.join("store/conversations/conv_roll_a.json.zst").exists());
+    assert!(standalone_archive(&dir, "conv_roll_a").is_some());
 
     // Roll up in blocks of two: three conversations -> two segments.
     let out = convo(&dir, &["rollup", "--all", "--block-size", "2", "--json"]);
@@ -496,7 +573,7 @@ fn rollup_packs_archives_and_keeps_them_readable() {
     let receipt = parse_stdout(&out);
     assert_eq!(receipt["rolled_up"].as_u64(), Some(3));
     assert_eq!(receipt["segments"].as_array().unwrap().len(), 2);
-    assert!(!dir.join("store/conversations/conv_roll_a.json.zst").exists());
+    assert!(standalone_archive(&dir, "conv_roll_a").is_none());
 
     // Everything is still listable, showable and searchable.
     let out = convo(&dir, &["list", "--limit", "0", "--json"]);
@@ -538,7 +615,7 @@ fn rollup_packs_archives_and_keeps_them_readable() {
     let receipt = parse_stdout(&out);
     assert_eq!(receipt["status"], "updated");
     assert_eq!(receipt["total_turns"].as_u64(), Some(3));
-    assert!(dir.join("store/conversations/conv_roll_a.json.zst").exists());
+    assert!(standalone_archive(&dir, "conv_roll_a").is_some());
 
     // Reindexing must not resurrect the stale segment copy as a duplicate.
     let out = convo(&dir, &["reindex", "--json"]);
